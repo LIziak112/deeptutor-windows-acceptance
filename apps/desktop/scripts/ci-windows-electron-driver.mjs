@@ -406,10 +406,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 `;
 
 async function startCiWin32Helper() {
-  const encoded = Buffer.from(POWERSHELL_WIN32_CAPTURE_AND_INPUT, 'utf16le').toString('base64');
+  const scriptFile = path.join(home, 'win32-ci-helper.ps1');
+  await writeFile(scriptFile, POWERSHELL_WIN32_CAPTURE_AND_INPUT, 'utf8');
   const child = spawn(
     'powershell.exe',
-    ['-NoProfile', '-NoLogo', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    ['-NoProfile', '-NoLogo', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile],
     { stdio: ['pipe', 'pipe', 'pipe'] },
   );
   let stderr = '';
