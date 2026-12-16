@@ -1,0 +1,182 @@
+name: Windows Native Acceptance
+
+on:
+  push:
+    branches:
+      - ci/windows-acceptance-run
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-acceptance:
+    name: Windows Native Shell + Next.js Acceptance
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            apps/desktop/package-lock.json
+            web/package-lock.json
+
+      - name: Probe Win32 display topology and attempt 1920x1080 desktop mode
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidenceDir = Join-Path $env:RUNNER_TEMP 'windows-evidence'
+          New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+
+          $code = @"
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+
+          public static class DisplayModeHelper {
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+            public struct DEVMODE {
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+              public short dmSpecVersion;
+              public short dmDriverVersion;
+              public short dmSize;
+              public short dmDriverExtra;
+              public int dmFields;
+              public int dmPositionX;
+              public int dmPositionY;
+              public int dmDisplayOrientation;
+              public int dmDisplayFixedOutput;
+              public short dmColor;
+              public short dmDuplex;
+              public short dmYResolution;
+              public short dmTTOption;
+              public short dmCollate;
+              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+              public short dmLogPixels;
+              public int dmBitsPerPel;
+              public int dmPelsWidth;
+              public int dmPelsHeight;
+              public int dmDisplayFlags;
+              public int dmDisplayFrequency;
+              public int dmICMMethod;
+              public int dmICMIntent;
+              public int dmMediaType;
+              public int dmDitherType;
+              public int dmReserved1;
+              public int dmReserved2;
+              public int dmPanningWidth;
+              public int dmPanningHeight;
+            }
+
+            [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+            public static extern bool EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE devMode);
+
+            [DllImport("user32.dll", CharSet = CharSet.Ansi)]
+            public static extern int ChangeDisplaySettings(ref DEVMODE devMode, int flags);
+
+            [DllImport("user32.dll")]
+            public static extern int GetSystemMetrics(int nIndex);
+
+            [DllImport("user32.dll")]
+            public static extern uint GetDpiForSystem();
+
+            public static string TrySetBestDesktopMode() {
+              int beforeW = GetSystemMetrics(0);
+              int beforeH = GetSystemMetrics(1);
+              List<string> modes = new List<string>();
+              int[,] targets = new int[,] { {1920, 1080}, {1600, 900}, {1440, 900}, {1280, 1024}, {1280, 800} };
+              int changeResult = -999;
+
+              DEVMODE dm = new DEVMODE();
+              dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+              for (int i = 0; EnumDisplaySettings(null, i, ref dm); i++) {
+                string label = dm.dmPelsWidth + "x" + dm.dmPelsHeight + "@" + dm.dmBitsPerPel;
+                if (!modes.Contains(label)) modes.Add(label);
+              }
+
+              for (int t = 0; t < targets.GetLength(0); t++) {
+                int tw = targets[t, 0];
+                int th = targets[t, 1];
+                DEVMODE cand = new DEVMODE();
+                cand.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+                for (int i = 0; EnumDisplaySettings(null, i, ref cand); i++) {
+                  if (cand.dmPelsWidth == tw && cand.dmPelsHeight == th && cand.dmBitsPerPel >= 24) {
+                    cand.dmFields = 0x00080000 | 0x00100000; // DM_PELSWIDTH | DM_PELSHEIGHT
+                    changeResult = ChangeDisplaySettings(ref cand, 0);
+                    if (changeResult == 0) break;
+                  }
+                }
+                if (changeResult == 0) break;
+              }
+
+              int afterW = GetSystemMetrics(0);
+              int afterH = GetSystemMetrics(1);
+              int monitors = GetSystemMetrics(80);
+              uint dpi = GetDpiForSystem();
+              return string.Format("before={0}x{1};after={2}x{3};changeResult={4};smCmonitors={5};systemDpi={6};availableModes={7}",
+                beforeW, beforeH, afterW, afterH, changeResult, monitors, dpi, string.Join(",", modes));
+            }
+          }
+          "@
+          Add-Type -TypeDefinition $code -Language CSharp
+          $summary = [DisplayModeHelper]::TrySetBestDesktopMode()
+          Write-Host "Display probe: $summary"
+          @{ summary = $summary } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $evidenceDir 'win32-host-display.json')
+
+      - name: Install and run apps/desktop native Windows test suite
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $logFile = Join-Path $env:RUNNER_TEMP 'windows-evidence\desktop-npm-test.log'
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmd /c "npm test > `"$logFile`" 2>&1"
+          $testExit = $LASTEXITCODE
+          Get-Content $logFile
+          if ($testExit -ne 0) { exit $testExit }
+
+      - name: Build production Next.js standalone frontend
+        working-directory: web
+        shell: pwsh
+        env:
+          BACKEND_PORT: "18801"
+          NEXT_PUBLIC_API_BASE: "http://127.0.0.1:18801"
+          DEEPTUTOR_API_BASE_URL: "http://127.0.0.1:18801"
+          NEXT_PUBLIC_AUTH_ENABLED: "false"
+          NEXT_TELEMETRY_DISABLED: "1"
+          NODE_OPTIONS: "--max-old-space-size=4096"
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Open DeepTutor + Next.js Windows scaling, sidebar, and SendInput acceptance
+        shell: pwsh
+        env:
+          WINDOWS_EVIDENCE_DIR: ${{ runner.temp }}\windows-evidence
+        run: |
+          node apps/desktop/scripts/ci-windows-integration.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-acceptance-evidence
+          path: ${{ runner.temp }}\windows-evidence
+          if-no-files-found: warn
+          retention-days: 14
