@@ -759,24 +759,24 @@ async function run() {
         return s?.selectionStart === 0 && s?.selectionEnd === seedText.length ? s : false;
       }, 'Next.js composer Ctrl+A');
 
-      clipboard.writeText('stale-nextjs-copy');
+      await clipboard.writeText('stale-nextjs-copy');
       await focusComposer();
       await win32.chord(hwnd, [VK_CONTROL], VK_C);
       const afterCopy = await until(async () => {
-        const clip = clipboard.readText();
+        const clip = await clipboard.readText();
         const s = await readComposer();
         return clip === seedText && s?.value === seedText ? { clipboard: clip, value: s.value } : false;
       }, 'Next.js composer Ctrl+C');
 
-      clipboard.writeText('stale-nextjs-cut');
+      await clipboard.writeText('stale-nextjs-cut');
       await win32.chord(hwnd, [VK_CONTROL], VK_X);
       const afterCut = await until(async () => {
-        const clip = clipboard.readText();
+        const clip = await clipboard.readText();
         const s = await readComposer();
         return clip === seedText && s?.value === '' ? { clipboard: clip, value: s.value } : false;
       }, 'Next.js composer Ctrl+X');
 
-      clipboard.writeText(pasteText);
+      await clipboard.writeText(pasteText);
       await focusComposer();
       await win32.chord(hwnd, [VK_CONTROL], VK_V);
       const afterPaste = await until(async () => {

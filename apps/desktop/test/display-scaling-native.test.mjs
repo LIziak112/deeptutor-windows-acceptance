@@ -88,7 +88,7 @@ test('Windows display scaling at 100%, 125%, and 150% preserves layout, themes, 
     }
 
     return { osProbe: probe, scales };
-  });
+  })();
 
   await writeFile(path.join(root, 'display-scaling-report.json'), JSON.stringify(report, null, 2));
   t.diagnostic(JSON.stringify(report));
@@ -183,7 +183,7 @@ test('Windows mixed-DPI multi-display moves, compact high-DPI work areas, and un
       scenarios: results,
       offlineUnplugReopen: offlineObserved,
     };
-  });
+  })();
 
   await writeFile(path.join(root, 'mixed-dpi-report.json'), JSON.stringify(report, null, 2));
   t.diagnostic(JSON.stringify(report));

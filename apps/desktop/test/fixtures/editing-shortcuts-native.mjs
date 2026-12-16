@@ -198,7 +198,7 @@ async function run() {
     const readEditor = id => content.executeJavaScript(`window.__readEditor(${JSON.stringify(id)})`);
     const inspectEditor = async id => ({
       editor: await readEditor(id),
-      clipboard: clipboard.readText(),
+      clipboard: await clipboard.readText(),
     });
 
     async function ensureFocused(id, collapseStart = false) {
@@ -272,17 +272,17 @@ async function run() {
         }, `${spec.id}: Ctrl+A selects full editor contents`, 3000, () => inspectEditor(spec.id));
 
         // 3. Ctrl+C copies selection to the real Win32 OS clipboard.
-        clipboard.writeText('stale-before-copy');
+        await clipboard.writeText('stale-before-copy');
         await ensureFocused(spec.id);
         await win32.chord(hwnd, [VK_CONTROL], VK_C);
         const afterCopy = await until(async () => {
-          const clip = clipboard.readText();
+          const clip = await clipboard.readText();
           const state = await readEditor(spec.id);
           return clip === spec.seed && state.text === spec.seed ? { clipboard: clip, text: state.text } : false;
         }, `${spec.id}: Ctrl+C writes selected text to Win32 clipboard`, 3000, () => inspectEditor(spec.id));
 
         // 4. Ctrl+X cuts selection to the Win32 OS clipboard and empties the editor.
-        clipboard.writeText('stale-before-cut');
+        await clipboard.writeText('stale-before-cut');
         const preCut = await readEditor(spec.id);
         if (preCut.selectedText !== spec.seed) {
           await ensureFocused(spec.id, true);
@@ -291,13 +291,13 @@ async function run() {
         }
         await win32.chord(hwnd, [VK_CONTROL], VK_X);
         const afterCut = await until(async () => {
-          const clip = clipboard.readText();
+          const clip = await clipboard.readText();
           const state = await readEditor(spec.id);
           return state.text === '' && clip === spec.seed ? { clipboard: clip, text: state.text } : false;
         }, `${spec.id}: Ctrl+X empties editor and copies cut text to Win32 clipboard`, 3000, () => inspectEditor(spec.id));
 
         // 5. Ctrl+V pastes a fresh sentinel from the Win32 OS clipboard.
-        clipboard.writeText(spec.paste);
+        await clipboard.writeText(spec.paste);
         await ensureFocused(spec.id);
         await win32.chord(hwnd, [VK_CONTROL], VK_V);
         const afterPaste = await until(async () => {
