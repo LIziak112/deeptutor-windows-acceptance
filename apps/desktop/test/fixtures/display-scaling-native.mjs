@@ -406,16 +406,7 @@ async function runAppScenario(mainURL) {
         );
       };
 
-      if (scenario.endsWith('-reopen')) {
-        const prev = JSON.parse(await readFile(path.join(home, 'mixed-observed.json'), 'utf8'));
-        const reopened = window.getNormalBounds();
-        assertBoundsNear(reopened, prev.recoveredNormalBounds, `${scenario}: cold-start bounds`);
-        assertReachableOnPrimary(reopened, `${scenario}: reachable titlebar`);
-        await writeFile(
-          path.join(home, 'mixed-reopen.json'),
-          JSON.stringify({ scenario, reopenedNormalBounds: reopened, isMaximized: window.isMaximized() }, null, 2),
-        );
-      } else if (scenario === 'offline-unplug-reopen') {
+      if (scenario === 'offline-unplug-reopen') {
         const reopened = window.getNormalBounds();
         assertReachableOnPrimary(reopened, 'offline-unplug-reopen');
         assert.ok(reopened.width >= 820 - 2 && reopened.height >= 560 - 2,
@@ -423,6 +414,15 @@ async function runAppScenario(mainURL) {
         await writeFile(
           path.join(home, 'mixed-observed.json'),
           JSON.stringify({ scenario, recoveredNormalBounds: reopened, realOsPrimary: topology.realOsPrimary }, null, 2),
+        );
+      } else if (scenario.endsWith('-reopen')) {
+        const prev = JSON.parse(await readFile(path.join(home, 'mixed-observed.json'), 'utf8'));
+        const reopened = window.getNormalBounds();
+        assertBoundsNear(reopened, prev.recoveredNormalBounds, `${scenario}: cold-start bounds`);
+        assertReachableOnPrimary(reopened, `${scenario}: reachable titlebar`);
+        await writeFile(
+          path.join(home, 'mixed-reopen.json'),
+          JSON.stringify({ scenario, reopenedNormalBounds: reopened, isMaximized: window.isMaximized() }, null, 2),
         );
       } else if (scenario === 'compact-hidpi-unplug') {
         // Move onto compact 150% secondary display (workArea 760x520 < 820x560).

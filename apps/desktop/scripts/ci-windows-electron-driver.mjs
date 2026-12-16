@@ -716,20 +716,30 @@ async function run() {
       })()`);
 
       const focusComposer = async (collapseStart = false) => {
+        let switched = false;
         await until(async () => {
           const fg = await win32.focus(hwnd);
-          window.focus();
-          content.focus();
-          await content.executeJavaScript(`(() => {
-            const el = document.querySelector('main[data-desktop-main] textarea');
-            if (!el) return false;
-            el.focus();
-            if (${JSON.stringify(collapseStart)}) el.setSelectionRange(0, 0);
-            return document.activeElement === el;
-          })()`);
+          const before = await readComposer();
+          if (!before?.isFocused) {
+            content.focus();
+            switched = true;
+          }
+          if (!before?.isFocused || collapseStart) {
+            await content.executeJavaScript(`(async () => {
+              const el = document.querySelector('main[data-desktop-main] textarea');
+              if (!el) return false;
+              if (document.activeElement !== el) {
+                el.focus();
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+              }
+              if (${JSON.stringify(collapseStart)}) el.setSelectionRange(0, 0);
+              return document.activeElement === el;
+            })()`);
+          }
           const state = await readComposer();
           return fg.fgMatched && state?.isFocused ? state : false;
         }, 'Focus real Next.js /chat composer textarea');
+        if (switched) await delay(60);
       };
 
       const seedText = 'deeptutor windows chat 2902';

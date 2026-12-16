@@ -51,40 +51,42 @@ const TEST_PAGE_HTML = `<!doctype html>
   <div id="rich" class="editor" contenteditable="true" spellcheck="false"></div>
   <script>
     window.__keyEvents = [];
-    window.addEventListener('keydown', event => {
-      window.__keyEvents.push({
-        target: event.target?.id || event.target?.tagName || null,
-        key: event.key,
-        code: event.code,
-        ctrl: event.ctrlKey,
-        shift: event.shiftKey,
-        alt: event.altKey,
-      });
-      if (window.__keyEvents.length > 80) window.__keyEvents.shift();
-    }, true);
+    for (const type of ['keydown', 'copy', 'cut', 'paste']) {
+      window.addEventListener(type, event => {
+        window.__keyEvents.push({
+          type,
+          target: event.target?.id || event.target?.tagName || null,
+          key: event.key ?? null,
+          code: event.code ?? null,
+          ctrl: event.ctrlKey ?? null,
+          shift: event.shiftKey ?? null,
+        });
+        if (window.__keyEvents.length > 80) window.__keyEvents.shift();
+      }, true);
+    }
 
-    window.__resetEditor = id => {
-      const old = document.getElementById(id);
-      const fresh = old.cloneNode(false);
-      old.replaceWith(fresh);
+    window.__collapseStart = id => {
+      const el = document.getElementById(id);
+      if (el.isContentEditable) {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else if (typeof el.setSelectionRange === 'function') {
+        el.setSelectionRange(0, 0);
+      }
       return true;
     };
 
-    window.__focusEditor = (id, collapseStart = false) => {
+    window.__focusEditor = async (id, collapseStart = false) => {
       const el = document.getElementById(id);
-      el.focus();
-      if (collapseStart) {
-        if (el.isContentEditable) {
-          const sel = window.getSelection();
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          range.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        } else if (typeof el.setSelectionRange === 'function') {
-          el.setSelectionRange(0, 0);
-        }
+      if (document.activeElement !== el) {
+        el.focus();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       }
+      if (collapseStart) window.__collapseStart(id);
       return document.activeElement?.id === id;
     };
 
@@ -120,7 +122,7 @@ const TEST_PAGE_HTML = `<!doctype html>
 </body>
 </html>`;
 
-async function until(check, label, timeoutMs = 4000) {
+async function until(check, label, timeoutMs = 4000, inspect = null) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
@@ -132,8 +134,12 @@ async function until(check, label, timeoutMs = 4000) {
     }
     await delay(20);
   }
+  let extra = '';
+  if (inspect) {
+    try { extra = ` [state=${JSON.stringify(await inspect())}]`; } catch {}
+  }
   const suffix = lastError ? ` (${lastError.message})` : '';
-  assert.fail(`Timed out: ${label}${suffix}`);
+  assert.fail(`Timed out: ${label}${suffix}${extra}`);
 }
 
 async function run() {
@@ -190,18 +196,34 @@ async function run() {
     win32 = await startWin32Helper();
 
     const readEditor = id => content.executeJavaScript(`window.__readEditor(${JSON.stringify(id)})`);
+    const inspectEditor = async id => ({
+      editor: await readEditor(id),
+      clipboard: clipboard.readText(),
+    });
 
     async function ensureFocused(id, collapseStart = false) {
+      let switchedFocus = false;
       await until(async () => {
         const fg = await win32.focus(hwnd);
-        window.focus();
-        content.focus();
-        await content.executeJavaScript(
-          `window.__focusEditor(${JSON.stringify(id)}, ${JSON.stringify(collapseStart)})`,
-        );
-        const state = await readEditor(id);
-        return fg.fgMatched && state.hasFocus && state.activeId === id ? state : false;
-      }, `Win32 foreground and DOM focus on #${id}`);
+        const before = await readEditor(id);
+        if (!before.hasFocus) {
+          // Focus WebContentsView directly; calling window.focus() shifts focus to the private shell WebContents.
+          content.focus();
+          switchedFocus = true;
+        }
+        if (before.activeId !== id || collapseStart) {
+          if (before.activeId !== id) switchedFocus = true;
+          await content.executeJavaScript(
+            `window.__focusEditor(${JSON.stringify(id)}, ${JSON.stringify(collapseStart)})`,
+          );
+        }
+        const after = await readEditor(id);
+        return fg.fgMatched && after.hasFocus && after.activeId === id ? after : false;
+      }, `Win32 foreground and DOM focus on #${id}`, 4000, () => inspectEditor(id));
+      if (switchedFocus) {
+        // Allow RenderWidgetHostViewAura TextInputStateChanged IPC to settle before Win32 SendInput characters arrive.
+        await delay(60);
+      }
     }
 
     const editors = [
@@ -213,142 +235,130 @@ async function run() {
     const editorReports = [];
 
     for (const spec of editors) {
-      let attemptError;
-      let record = null;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          await content.executeJavaScript(`window.__resetEditor(${JSON.stringify(spec.id)})`);
-          await ensureFocused(spec.id);
+      try {
+        await ensureFocused(spec.id);
 
-          // 1. Type initial seed characters through Win32 SendInput so Blink builds a real typing undo stack.
-          await win32.type(hwnd, spec.seed);
-          const afterType = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text === spec.seed ? state : false;
-          }, `${spec.id}: typed seed via SendInput`, 2500);
+        // 1. Type initial seed characters through Win32 SendInput so Blink builds a real typing undo stack.
+        await win32.type(hwnd, spec.seed);
+        const afterType = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text === spec.seed ? state : false;
+        }, `${spec.id}: typed seed via SendInput`, 3000, () => inspectEditor(spec.id));
 
-          // Prove typing undo/redo works on Blink's native typing history before testing clipboard steps.
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL], VK_Z);
-          const afterTypingUndo = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text !== spec.seed && state.text.length < spec.seed.length ? state : false;
-          }, `${spec.id}: Ctrl+Z undoes typed text`, 2500);
+        // Prove typing undo/redo works on Blink's native typing history before testing clipboard steps.
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL], VK_Z);
+        const afterTypingUndo = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text !== spec.seed && state.text.length < spec.seed.length ? state : false;
+        }, `${spec.id}: Ctrl+Z undoes typed text`, 3000, () => inspectEditor(spec.id));
 
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL], VK_Y);
-          const afterTypingRedo = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text === spec.seed ? state : false;
-          }, `${spec.id}: Ctrl+Y redoes typed text`, 2500);
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL], VK_Y);
+        const afterTypingRedo = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text === spec.seed ? state : false;
+        }, `${spec.id}: Ctrl+Y redoes typed text`, 3000, () => inspectEditor(spec.id));
 
-          // 2. Collapse caret to 0 and send Ctrl+A via Win32 SendInput.
+        // 2. Collapse caret to 0 and send Ctrl+A via Win32 SendInput.
+        await ensureFocused(spec.id, true);
+        await win32.chord(hwnd, [VK_CONTROL], VK_A);
+        const afterSelectAll = await until(async () => {
+          const state = await readEditor(spec.id);
+          const fullRange = spec.kind === 'contenteditable'
+            ? state.selectedText === spec.seed
+            : state.selectionStart === 0 && state.selectionEnd === spec.seed.length && state.selectedText === spec.seed;
+          return fullRange ? state : false;
+        }, `${spec.id}: Ctrl+A selects full editor contents`, 3000, () => inspectEditor(spec.id));
+
+        // 3. Ctrl+C copies selection to the real Win32 OS clipboard.
+        clipboard.writeText('stale-before-copy');
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL], VK_C);
+        const afterCopy = await until(async () => {
+          const clip = clipboard.readText();
+          const state = await readEditor(spec.id);
+          return clip === spec.seed && state.text === spec.seed ? { clipboard: clip, text: state.text } : false;
+        }, `${spec.id}: Ctrl+C writes selected text to Win32 clipboard`, 3000, () => inspectEditor(spec.id));
+
+        // 4. Ctrl+X cuts selection to the Win32 OS clipboard and empties the editor.
+        clipboard.writeText('stale-before-cut');
+        const preCut = await readEditor(spec.id);
+        if (preCut.selectedText !== spec.seed) {
           await ensureFocused(spec.id, true);
           await win32.chord(hwnd, [VK_CONTROL], VK_A);
-          const afterSelectAll = await until(async () => {
-            const state = await readEditor(spec.id);
-            const fullRange = spec.kind === 'contenteditable'
-              ? state.selectedText === spec.seed
-              : state.selectionStart === 0 && state.selectionEnd === spec.seed.length && state.selectedText === spec.seed;
-            return fullRange ? state : false;
-          }, `${spec.id}: Ctrl+A selects full editor contents`, 2500);
-
-          // 3. Ctrl+C copies selection to the real Win32 OS clipboard.
-          clipboard.writeText('stale-before-copy');
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL], VK_C);
-          const afterCopy = await until(async () => {
-            const clip = clipboard.readText();
-            const state = await readEditor(spec.id);
-            return clip === spec.seed && state.text === spec.seed ? { clipboard: clip, text: state.text } : false;
-          }, `${spec.id}: Ctrl+C writes selected text to Win32 clipboard`, 2500);
-
-          // 4. Ctrl+X cuts selection to the Win32 OS clipboard and empties the editor.
-          clipboard.writeText('stale-before-cut');
-          const preCut = await readEditor(spec.id);
-          if (preCut.selectedText !== spec.seed) {
-            await ensureFocused(spec.id, true);
-            await win32.chord(hwnd, [VK_CONTROL], VK_A);
-            await until(async () => (await readEditor(spec.id)).selectedText === spec.seed, `${spec.id}: reselect before cut`, 1500);
-          }
-          await win32.chord(hwnd, [VK_CONTROL], VK_X);
-          const afterCut = await until(async () => {
-            const clip = clipboard.readText();
-            const state = await readEditor(spec.id);
-            return state.text === '' && clip === spec.seed ? { clipboard: clip, text: state.text } : false;
-          }, `${spec.id}: Ctrl+X empties editor and copies cut text to Win32 clipboard`, 2500);
-
-          // 5. Ctrl+V pastes a fresh sentinel from the Win32 OS clipboard.
-          clipboard.writeText(spec.paste);
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL], VK_V);
-          const afterPaste = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text === spec.paste ? state : false;
-          }, `${spec.id}: Ctrl+V pastes sentinel from Win32 clipboard`, 2500);
-
-          // 6. Ctrl+Z reverts the paste back to the pre-paste empty state.
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL], VK_Z);
-          const afterUndoPaste = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text === '' ? state : false;
-          }, `${spec.id}: Ctrl+Z reverts paste to empty pre-paste state`, 2500);
-
-          // 7. Ctrl+Y restores the pasted sentinel on Windows.
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL], VK_Y);
-          const afterRedoCtrlY = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text === spec.paste ? state : false;
-          }, `${spec.id}: Ctrl+Y restores pasted sentinel`, 2500);
-
-          // 8. Ctrl+Z then Ctrl+Shift+Z also restores the pasted sentinel.
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL], VK_Z);
-          const afterSecondUndo = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text === '' ? state : false;
-          }, `${spec.id}: second Ctrl+Z reverts before Ctrl+Shift+Z`, 2500);
-
-          await ensureFocused(spec.id);
-          await win32.chord(hwnd, [VK_CONTROL, VK_SHIFT], VK_Z);
-          const afterRedoCtrlShiftZ = await until(async () => {
-            const state = await readEditor(spec.id);
-            return state.text === spec.paste ? state : false;
-          }, `${spec.id}: Ctrl+Shift+Z restores pasted sentinel`, 2500);
-
-          record = {
-            id: spec.id,
-            kind: spec.kind,
-            attempts: attempt,
-            typed: afterType.text,
-            typingUndoText: afterTypingUndo.text,
-            typingRedoText: afterTypingRedo.text,
-            selectAll: {
-              selectionStart: afterSelectAll.selectionStart,
-              selectionEnd: afterSelectAll.selectionEnd,
-              selectedText: afterSelectAll.selectedText,
-            },
-            copy: afterCopy,
-            cut: afterCut,
-            pasteText: afterPaste.text,
-            undoPasteText: afterUndoPaste.text,
-            redoCtrlYText: afterRedoCtrlY.text,
-            secondUndoText: afterSecondUndo.text,
-            redoCtrlShiftZText: afterRedoCtrlShiftZ.text,
-          };
-          break;
-        } catch (error) {
-          attemptError = error;
-          if (attempt === 2) {
-            const keyEvents = await content.executeJavaScript('window.__keyEvents');
-            throw new Error(`${error.message}\nRecent key events: ${JSON.stringify(keyEvents.slice(-16))}`);
-          }
+          await until(async () => (await readEditor(spec.id)).selectedText === spec.seed, `${spec.id}: reselect before cut`, 2000);
         }
+        await win32.chord(hwnd, [VK_CONTROL], VK_X);
+        const afterCut = await until(async () => {
+          const clip = clipboard.readText();
+          const state = await readEditor(spec.id);
+          return state.text === '' && clip === spec.seed ? { clipboard: clip, text: state.text } : false;
+        }, `${spec.id}: Ctrl+X empties editor and copies cut text to Win32 clipboard`, 3000, () => inspectEditor(spec.id));
+
+        // 5. Ctrl+V pastes a fresh sentinel from the Win32 OS clipboard.
+        clipboard.writeText(spec.paste);
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL], VK_V);
+        const afterPaste = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text === spec.paste ? state : false;
+        }, `${spec.id}: Ctrl+V pastes sentinel from Win32 clipboard`, 3000, () => inspectEditor(spec.id));
+
+        // 6. Ctrl+Z reverts the paste back to the pre-paste empty state.
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL], VK_Z);
+        const afterUndoPaste = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text === '' ? state : false;
+        }, `${spec.id}: Ctrl+Z reverts paste to empty pre-paste state`, 3000, () => inspectEditor(spec.id));
+
+        // 7. Ctrl+Y restores the pasted sentinel on Windows.
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL], VK_Y);
+        const afterRedoCtrlY = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text === spec.paste ? state : false;
+        }, `${spec.id}: Ctrl+Y restores pasted sentinel`, 3000, () => inspectEditor(spec.id));
+
+        // 8. Ctrl+Z then Ctrl+Shift+Z also restores the pasted sentinel.
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL], VK_Z);
+        const afterSecondUndo = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text === '' ? state : false;
+        }, `${spec.id}: second Ctrl+Z reverts before Ctrl+Shift+Z`, 3000, () => inspectEditor(spec.id));
+
+        await ensureFocused(spec.id);
+        await win32.chord(hwnd, [VK_CONTROL, VK_SHIFT], VK_Z);
+        const afterRedoCtrlShiftZ = await until(async () => {
+          const state = await readEditor(spec.id);
+          return state.text === spec.paste ? state : false;
+        }, `${spec.id}: Ctrl+Shift+Z restores pasted sentinel`, 3000, () => inspectEditor(spec.id));
+
+        editorReports.push({
+          id: spec.id,
+          kind: spec.kind,
+          typed: afterType.text,
+          typingUndoText: afterTypingUndo.text,
+          typingRedoText: afterTypingRedo.text,
+          selectAll: {
+            selectionStart: afterSelectAll.selectionStart,
+            selectionEnd: afterSelectAll.selectionEnd,
+            selectedText: afterSelectAll.selectedText,
+          },
+          copy: afterCopy,
+          cut: afterCut,
+          pasteText: afterPaste.text,
+          undoPasteText: afterUndoPaste.text,
+          redoCtrlYText: afterRedoCtrlY.text,
+          secondUndoText: afterSecondUndo.text,
+          redoCtrlShiftZText: afterRedoCtrlShiftZ.text,
+        });
+      } catch (error) {
+        const keyEvents = await content.executeJavaScript('window.__keyEvents');
+        throw new Error(`${error.message}\nRecent DOM events: ${JSON.stringify(keyEvents.slice(-20))}`);
       }
-      assert.ok(record, attemptError?.message ?? `Failed editor matrix for ${spec.id}`);
-      editorReports.push(record);
     }
 
     // Verify titlebar menu button mousedown prevents focus theft from WebContentsView.
@@ -378,7 +388,6 @@ async function run() {
     }
     assert.equal(titlebarFocusCheck.shellActiveTag, 'BODY');
 
-    // Also drive a real Chromium mouseDown on the first menu button and release off-button (avoiding modal TrackPopupMenu)
     const firstBtn = titlebarFocusCheck.buttons[0];
     window.webContents.sendInputEvent({ type: 'mouseDown', x: firstBtn.x, y: firstBtn.y, button: 'left', clickCount: 1 });
     window.webContents.sendInputEvent({ type: 'mouseUp', x: firstBtn.x + 320, y: firstBtn.y, button: 'left', clickCount: 1 });
@@ -415,7 +424,7 @@ async function run() {
       return Math.abs(m.contentZoomFactor - 1.1) < 0.01 && Math.abs(m.contentDpr - zoomInitial.shellDpr * 1.1) < 0.02
         ? m
         : false;
-    }, 'Ctrl+= via Win32 SendInput zooms WebContentsView to 1.1x', 3000);
+    }, 'Ctrl+= via Win32 SendInput zooms WebContentsView to 1.1x', 3000, readZoomMetrics);
     assert.equal(zoomInMetrics.shellZoomFactor, 1);
     assert.equal(zoomInMetrics.shellDpr, zoomInitial.shellDpr);
 
@@ -426,7 +435,7 @@ async function run() {
       return Math.abs(m.contentZoomFactor - 1) < 0.01 && Math.abs(m.contentDpr - zoomInitial.shellDpr) < 0.02
         ? m
         : false;
-    }, 'Ctrl+0 via Win32 SendInput resets WebContentsView to 1.0x', 3000);
+    }, 'Ctrl+0 via Win32 SendInput resets WebContentsView to 1.0x', 3000, readZoomMetrics);
     assert.equal(zoomResetMetrics.shellZoomFactor, 1);
     assert.equal(zoomResetMetrics.shellDpr, zoomInitial.shellDpr);
 

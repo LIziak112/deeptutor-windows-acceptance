@@ -12,6 +12,10 @@ const exec = promisify(execFile);
 const fixture = fileURLToPath(new URL('./fixtures/display-scaling-native.mjs', import.meta.url));
 
 async function runFixture(electron, args, extraEnv, label) {
+  return withWin32GuiLock(() => runFixtureLocked(electron, args, extraEnv, label));
+}
+
+async function runFixtureLocked(electron, args, extraEnv, label) {
   const env = { ...process.env, ...extraEnv };
   delete env.ELECTRON_RUN_AS_NODE;
   try {
@@ -33,7 +37,7 @@ test('Windows display scaling at 100%, 125%, and 150% preserves layout, themes, 
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   const { default: electron } = await import('electron');
 
-  const report = await withWin32GuiLock(async () => {
+  const report = await (async () => {
     const probeHome = path.join(root, 'probe');
     await mkdir(probeHome, { recursive: true });
     await runFixture(electron, [], { OPEN_DEEPTUTOR_TEST_HOME: probeHome, DISPLAY_TEST_MODE: 'probe' }, 'OS display probe');
@@ -99,7 +103,7 @@ test('Windows mixed-DPI multi-display moves, compact high-DPI work areas, and un
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
   const { default: electron } = await import('electron');
 
-  const report = await withWin32GuiLock(async () => {
+  const report = await (async () => {
     const probeHome = path.join(root, 'probe');
     await mkdir(probeHome, { recursive: true });
     await runFixture(electron, [], { OPEN_DEEPTUTOR_TEST_HOME: probeHome, DISPLAY_TEST_MODE: 'probe' }, 'Win32 monitor probe');
