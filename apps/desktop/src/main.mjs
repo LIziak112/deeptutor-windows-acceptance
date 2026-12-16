@@ -299,8 +299,16 @@ function updateInterface(next) {
   if (paletteChanged) scheduleChromeColorSync(120);
 }
 
+function colorMatchesChromeTheme(hex, theme) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return theme === 'dark' ? luminance < 0.5 : luminance >= 0.5;
+}
+
 /** Sample the composited sidebar color below the title bar to avoid a seam. */
-async function syncChromeColorFromView() {
+async function syncChromeColorFromView(attempt = 0) {
   if (!WINDOWS || !webViewReady()) return;
   try {
     const hex = await view.webContents.executeJavaScript(`(() => {
@@ -333,7 +341,13 @@ async function syncChromeColorFromView() {
       if (!acc) return null;
       return '#' + acc.map(v => v.toString(16).padStart(2, '0')).join('');
     })()`);
-    const nextBg = typeof hex === 'string' && /^#[0-9a-f]{6}$/i.test(hex) ? hex : null;
+    const validHex = typeof hex === 'string' && /^#[0-9a-f]{6}$/i.test(hex) ? hex : null;
+    const matched = Boolean(validHex && colorMatchesChromeTheme(validHex, ui.theme));
+    // Reject pre-hydration flashes whose polarity opposes the shell theme symbols, and retry once hydrated.
+    if (validHex && !matched && attempt < 8) {
+      scheduleChromeColorSync(180, attempt + 1);
+    }
+    const nextBg = matched ? validHex : null;
     if (nextBg === ui.chromeBg) return;
     ui = { ...ui, chromeBg: nextBg };
     applyThemeChrome();
@@ -341,9 +355,9 @@ async function syncChromeColorFromView() {
   } catch { /* Ignore a sample interrupted by navigation. */ }
 }
 
-function scheduleChromeColorSync(delay = 80) {
+function scheduleChromeColorSync(delay = 80, attempt = 0) {
   clearTimeout(chromeSyncTimer);
-  chromeSyncTimer = setTimeout(() => void syncChromeColorFromView(), delay);
+  chromeSyncTimer = setTimeout(() => void syncChromeColorFromView(attempt), delay);
 }
 
 function webViewReady() {
@@ -622,7 +636,10 @@ async function openContent(ready, installed) {
     contentVisible = true;
     status(ready);
     content.focus();
-    if (WINDOWS) buildMenu();
+    if (WINDOWS) {
+      buildMenu();
+      scheduleChromeColorSync(120);
+    }
     return true;
   }
   return false;

@@ -130,6 +130,7 @@ async function measureChromeAndView(window, contentView) {
         theme: root.dataset.theme,
         palette: root.dataset.palette,
         titlebarHeight: titleRect.height,
+        titlebarBg: getComputedStyle(titlebar).backgroundColor,
         menusRect: {
           left: navRect.left,
           right: navRect.right,
@@ -188,6 +189,15 @@ function assertViewAndTitlebarLayout(snapshot, expectedScale, expectedTheme, sta
   const tops = shellInfo.buttons.map(b => b.top);
   const bottoms = shellInfo.buttons.map(b => b.bottom);
   assert.ok(Math.max(...bottoms) - Math.min(...tops) <= 28, `${stateLabel}: titlebar buttons wrapped onto multiple lines`);
+
+  const rgbMatch = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/.exec(shellInfo.titlebarBg || '');
+  assert.ok(rgbMatch, `${stateLabel}: readable titlebar background (${shellInfo.titlebarBg})`);
+  const lum = (0.2126 * Number(rgbMatch[1]) + 0.7152 * Number(rgbMatch[2]) + 0.0722 * Number(rgbMatch[3])) / 255;
+  if (expectedTheme === 'dark') {
+    assert.ok(lum < 0.25, `${stateLabel}: dark titlebar background (${shellInfo.titlebarBg}) must stay dark`);
+  } else {
+    assert.ok(lum > 0.75, `${stateLabel}: light titlebar background (${shellInfo.titlebarBg}) must stay light`);
+  }
 }
 
 async function runAppScenario(mainURL) {
@@ -250,7 +260,11 @@ async function runAppScenario(mainURL) {
 
     server = createServer((_req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end('<!doctype html><title>Scaling check</title><body style="margin:0;background:#f7f7f8"><main>Scaling check</main></body>');
+      const delayedDarkScript = theme === 'dark'
+        ? '<script>setTimeout(() => { document.body.style.background = "#171719"; }, 180);</script>'
+        : '';
+      // Start light (#f7f7f8) even on dark launches to mirror pre-hydration SSR before /api/settings/ui resolves.
+      res.end(`<!doctype html><title>Scaling check</title><body style="margin:0;background:#f7f7f8"><main>Scaling check</main>${delayedDarkScript}</body>`);
     });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -284,11 +298,15 @@ async function runAppScenario(mainURL) {
 
       const waitLayoutSettled = () => until(async () => {
         const snap = await measureChromeAndView(window, contentView);
+        const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/.exec(snap.shellInfo.titlebarBg || '');
+        const lum = rgb ? (0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3])) / 255 : -1;
+        const polarityOk = theme === 'dark' ? (lum >= 0 && lum < 0.25) : lum > 0.75;
         const matches = snap.viewBounds.x === 0
           && snap.viewBounds.y === WINDOWS_HEADER_HEIGHT
           && Math.abs(snap.viewBounds.width - snap.contentBounds.width) <= 1
           && Math.abs(snap.viewBounds.height - (snap.contentBounds.height - WINDOWS_HEADER_HEIGHT)) <= 1
-          && snap.shellInfo.palette === theme;
+          && snap.shellInfo.palette === theme
+          && polarityOk;
         return matches ? snap : false;
       }, `scale=${expectedScale} cycle=${cycle} layout settled`);
 
@@ -377,6 +395,7 @@ async function runAppScenario(mainURL) {
           menusRect: normalSnap.shellInfo.menusRect,
           innerWidth: normalSnap.shellInfo.innerWidth,
           captionClearancePx: normalSnap.shellInfo.innerWidth - normalSnap.shellInfo.menusRect.right,
+          titlebarBg: normalSnap.shellInfo.titlebarBg,
         },
         maximizedViewBounds: maximizedSnap?.viewBounds ?? null,
         unmaximizedViewBounds: unmaximizedSnap?.viewBounds ?? null,
